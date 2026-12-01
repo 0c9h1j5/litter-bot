@@ -161,12 +161,7 @@ def load_gym(bottle="plan", shift=(0.0, 0.0), friction=None, scene="scenes/gym_v
     시험 때만 바꾸고 장면 파일은 고치지 않는다."""
     spec = mujoco.MjSpec.from_file(scene)
     if bottle == "cap":
-        b = spec.body("litter_bottle1"); g = b.first_geom()
-        z0 = -0.105  # 병 바닥 (body 원점 = 병 가운데)
-        g.size = [0.0325, 0.075, 0]; g.pos = [0, 0, z0 + 0.075]; g.mass = 0.016
-        for r, a, bz, mm, rgba in ((0.024, 0.150, 0.170, 0.002, [0, .6, 1, 1]), (0.018, 0.170, 0.180, 0.001, [0, .6, 1, 1]),
-                                   (0.015, 0.180, 0.210, 0.001, [1, 1, 1, 1])):
-            b.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, (bz - a) / 2, 0], pos=[0, 0, z0 + (a + bz) / 2], mass=mm, rgba=rgba)
+        cap_geometry(spec.body("litter_bottle1"))
     b = spec.body("litter_bottle1"); b.pos = [b.pos[0] + shift[0], b.pos[1] + shift[1], b.pos[2]]
     m = spec.compile()
     if friction is not None:   # 집게 두 면(고정 손가락·움직이는 집게) 마찰만 바꿔 본다
@@ -174,6 +169,16 @@ def load_gym(bottle="plan", shift=(0.0, 0.0), friction=None, scene="scenes/gym_v
             if m.geom(g).name == "arm_fixed_finger" or m.body(m.geom_bodyid[g]).name == "arm_moving_jaw_so101_v1":
                 m.geom_friction[g][0] = friction
     return m
+
+
+def cap_geometry(body):
+    """기존 병 몸체에 목과 뚜껑 형상을 넣는다."""
+    g = body.first_geom()
+    z0 = -0.105  # 병 바닥 (body 원점 = 병 가운데)
+    g.size = [0.0325, 0.075, 0]; g.pos = [0, 0, z0 + 0.075]; g.mass = 0.016
+    for r, a, bz, mm, rgba in ((0.024, 0.150, 0.170, 0.002, [0, .6, 1, 1]), (0.018, 0.170, 0.180, 0.001, [0, .6, 1, 1]),
+                               (0.015, 0.180, 0.210, 0.001, [1, 1, 1, 1])):
+        body.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, (bz - a) / 2, 0], pos=[0, 0, z0 + (a + bz) / 2], mass=mm, rgba=rgba)
 
 
 BEST = dict(plan=dict(gp=(0.0, 0.0, 0.034), tilt=30, zg=0.12),      # 기획안 원기둥: 시도한 것 중 덜 나쁜 설정
@@ -228,6 +233,18 @@ def pick(gp=None, tilt=None, bottle="plan", zg=None, shift=(0.0, 0.0), friction=
     dist = np.linalg.norm(goal - start[:2])
     say(f"다가가기: {dist:.2f} m 를 {out['t_drive']:.1f} s (상한 {V_APPROACH} m/s)")
 
+    out.update(pick_at_pose(m, d, I, bottle, zg=zg, gp=gp, tilt=tilt, zone=zone,
+                            smooth_arc=smooth_arc, seed=seed, roll_pref=roll_pref, say=say))
+    out["drift"] = np.linalg.norm(d.qpos[I["base_q"][:2]] - (goal - start[:2]))
+    out["t_total"] = out["t_drive"] + out["t_arm"]
+    return out
+
+
+def pick_at_pose(m, d, I, target, *, zg, gp, tilt, zone, smooth_arc, seed, roll_pref,
+                 say=lambda *_: None, observe=None, rest=None, max_ik_error=None):
+    """현재 차체 위치에서 집기·옮기기·접기를 같은 상태로 이어서 실행한다."""
+    bottle = target
+    out = {}
     # (b) 팔 계획. SO-101은 관절이 5개라 손가락을 '수평 + 집게 수평 닫힘'으로 바닥 10 cm 높이에 둘 수 없다
     #     (어깨·손목 관절 한계 — 측정 기록 참고). 그래서 손가락을 아래로 TILT 만큼 숙이고, 집게 닫는 축(z)만 수평으로 둔다.
     #     집는 점 = gripperframe 좌표 (0, 0, +0.034): 손끝 높이, 고정 손가락 면에서 병 반지름만큼 위.
@@ -289,6 +306,8 @@ def pick(gp=None, tilt=None, bottle="plan", zg=None, shift=(0.0, 0.0), friction=
     out["q_roll"] = float(q_pre[4])
 
     # (c) 실행
+    if max_ik_error is not None and max(errs.values()) > max_ik_error:
+        return dict(out, skipped_ik=True)
     q_home = np.array([d.qpos[a] for a in I["qadr"]])
     d.ctrl[I["act"]] = q_home
     seg = []
@@ -298,6 +317,8 @@ def pick(gp=None, tilt=None, bottle="plan", zg=None, shift=(0.0, 0.0), friction=
     tau["seg"] = {}
 
     def rec(dd):
+        if observe is not None:
+            observe(dd)
         tau["max"] = max(tau["max"], abs(dd.actuator_force[sl]))
         k = len(seg)
         tau["seg"][k] = max(tau["seg"].get(k, 0.0), abs(dd.actuator_force[sl]))
@@ -316,8 +337,12 @@ def pick(gp=None, tilt=None, bottle="plan", zg=None, shift=(0.0, 0.0), friction=
     move(m, d, I, q_drop, OPEN, seg, extra=0.5, rec=rec)
     move(m, d, I, q_over, OPEN, seg, rec=rec)
     t_arm = d.time - t_arm0
-    move(m, d, I, q_home, OPEN, seg, rec=rec)
-    for _ in range(500): drive(m, d, I, 0, 0, 0); mujoco.mj_step(m, d)
+    move(m, d, I, q_home if rest is None else rest, OPEN, seg, rec=rec)
+    for _ in range(500):
+        drive(m, d, I, 0, 0, 0)
+        mujoco.mj_step(m, d)
+        if observe is not None:
+            observe(d)
     # 판정: 병 무게중심이 바구니 안쪽 바닥 넓이 안(x·y)이고, 병이 서 있으면 무게중심이 테두리 + 6 cm 아래
     #       (병 21 cm > 바구니 깊이 10 cm 라 서 있는 병의 무게중심은 테두리보다 조금 높다), 집게는 벌린 채 떠나 있음
     sid = m.site(zone).id
@@ -326,16 +351,14 @@ def pick(gp=None, tilt=None, bottle="plan", zg=None, shift=(0.0, 0.0), friction=
     up = d.xmat[bottle].reshape(3, 3)[:, 2] @ np.array([0, 0, 1.0])
     inside = bool(abs(rel[0]) <= hs[0] and abs(rel[1]) <= hs[1]
                   and ((up > 0.7 and rel[2] <= hs[2] + 0.06) or rel[2] <= hs[2] - 0.0325))   # 서 있거나, 누워도 테두리 아래
-    drift = np.linalg.norm(d.qpos[I["base_q"][:2]] - (goal - start[:2]))
-    out.update(upright=float(up), held=held, inside=inside, t_arm=t_arm, segs=seg, tau_sl=tau["max"], drift=drift,
+    out.update(upright=float(up), held=held, inside=inside, t_arm=t_arm, segs=seg, tau_sl=tau["max"],
                bottle_rel=rel, bottle_z=d.xpos[bottle][2])
     say(f"팔 동작(집기 시작 → 바구니에 놓고 손 뺄 때까지): {t_arm:.1f} s, 구간 {np.round(seg, 2).tolist()}")
     say(f"결과: {'성공' if inside else '실패'} — 병 위치(바구니 기준) {np.round(rel, 3)}, 병 z {d.xpos[bottle][2]:.3f}, 병 축 cos {up:.2f} (1 = 서 있음)")
     say("   구간별 어깨 힘 최대 N·m:", {k: round(float(v), 2) for k, v in tau["seg"].items()})
     say("   구간 끝(멈춘 뒤) 어깨 힘 N·m:", {k: round(float(v), 2) for k, v in tau["end"].items()})
     out["tau_hold"] = max(tau["end"].values())
-    say(f"pick 중 어깨(shoulder_lift) 액추에이터 힘 최대 {tau['max']:.3f} N·m, 차체 밀림 {drift * 1000:.1f} mm")
-    out["t_total"] = out["t_drive"] + t_arm
+    say(f"pick 중 어깨(shoulder_lift) 액추에이터 힘 최대 {tau['max']:.3f} N·m")
     return out
 
 
